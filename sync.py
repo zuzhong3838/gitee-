@@ -4,7 +4,7 @@ sync.py — 自动同步到 Gitee 的脚本
 【给小白看的用法】
 
 方法 1：手动跑（任何时候）
-  .venv\Scripts\python.exe sync.py
+  .venv\\Scripts\\python.exe sync.py
 
 方法 2：双击 sync.bat
 
