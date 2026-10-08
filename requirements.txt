@@ -1,0 +1,8 @@
+# Python 3.14 兼容版本（2025 年 11 月后）
+# 老的 fastapi==0.115.6 + pydantic==2.10.6 会在 Python 3.14 上编译失败
+# (pydantic-core 0.22.x 不支持 3.14)
+fastapi>=0.115
+pydantic>=2.10
+uvicorn[standard]>=0.34
+httpx>=0.27
+pytest>=8.0

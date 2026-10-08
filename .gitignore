@@ -1,0 +1,40 @@
+# Python 虚拟环境（巨大，绝对不要推）
+.venv/
+venv/
+env/
+
+# Python 编译缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# pytest 缓存
+.pytest_cache/
+
+# 测试覆盖率
+.coverage
+htmlcov/
+
+# 数据库文件（本地测试数据，不应入仓）
+*.db
+*.sqlite
+*.sqlite3
+
+# 系统/编辑器临时文件
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# 日志
+*.log
+
+# 上传 / 下载临时文件
+uploads/
+downloads/
+
+# Windows 凭据（永远不能推！）
+.git-credentials
