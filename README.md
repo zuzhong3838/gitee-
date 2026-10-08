@@ -1,4 +1,4 @@
-# circle-points V2.2
+# circle-points V2.2.1
 
 继承 V2.1：
 - user / referral / point_ledger
@@ -131,3 +131,40 @@ GET /orders/ORDER100/audit
                 │
                 └──query──> /audit (append-only 时间线)
 ```
+
+## Gitee 自动同步
+
+仓库地址：`https://gitee.com/duzhonglxj/365-sharing.git`
+
+### 怎么同步
+
+| 场景 | 怎么做 |
+|---|---|
+| 手动双击 | 双击 `sync.bat` |
+| 命令行 | `.venv\\Scripts\\python.exe sync.py` |
+| DeepSeek 对话开始时 | 让 DeepSeek 在第一次回答前跑一次 sync.py（已配置） |
+| 每天定时 | Windows 任务计划程序配任务，每天 12:00 跑 `sync.bat` |
+
+### sync.py 的行为
+
+- 有变更 → `git add .` + `git commit -m "auto sync <时间戳>"` + `git push origin main`
+- 无变更 → 直接退出（**不污染 Gitee 历史**）
+
+### `.gitignore` 不推的内容
+
+- `.venv/`（虚拟环境，巨大）
+- `*.db`（本地测试数据库）
+- `__pycache__/`、`.pytest_cache/`（编译/测试缓存）
+- `.vscode/`、`.idea/`（IDE 配置）
+
+### Windows 任务计划程序配置（可选）
+
+如果你想完全自动、不依赖 DeepSeek：
+
+1. 打开"任务计划程序"（Win + R，输入 `taskschd.msc`）
+2. "创建任务"
+3. 触发器：每天 12:00
+4. 操作：启动程序 `F:\Obsidian\circle-points-v2\sync.bat`
+5. 保存
+
+之后每天 12:00 自动同步，即使你不开 DeepSeek。
