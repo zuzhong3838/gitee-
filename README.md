@@ -1,4 +1,4 @@
-# circle-points V2.2.1
+# circle-points V2.2.2
 
 继承 V2.1：
 - user / referral / point_ledger
@@ -21,15 +21,28 @@ MAX_REWARD_LEVEL = 15
 
 ## 规则 #2 — 尾差归平台，永不返推荐链
 
-| 尾差类型 | 来源 | 归属 |
-|---|---|---|
-| `ALLOCATION_TAIL` | B - 165/365B - 200/365B 的截断尾差 | `PLATFORM` |
-| `REWARD_TAIL` | 推荐链不够长时未分配的层 | `PLATFORM` |
+| kind | 来源 | 归属 | 公式 |
+|---|---|---|---|
+| `ALLOCATION_TAIL` | 公司 165/365 与分润池 200/365 之间的截断尾差 | `PLATFORM` | `trunc2(B - 165/365B - 200/365B)` |
+| `REWARD_TAIL` | (1/2)^n 多层累加 vs pool 的截断尾差（账务闭合） | `PLATFORM` | `trunc2(pool - sum(trunc2 每层理论值))` |
+| `UNALLOCATED_REWARD` | 推荐链不够长时未实际发放的层 | `PLATFORM` | 循环里累积 |
+
+**V2.2.2 修复**：REWARD_TAIL 之前始终为 0（账务闭合漏洞，0.07 元未入账）。
+现在正确计算并归平台。
 
 - `platform_take` 表 append-only
 - 业务方可以读：`GET /platform/take?order_id=...`
 - **不允许**通过任何渠道把尾差补发给推荐链上层
 - 即使订单退款，平台尾差也不退（合规 + 经济闭环）
+
+## 规则 #2.1 — 推荐环严格检测（V2.2.2 起）
+
+防推荐环的算法**不依赖 100 层上限**，而是用 visited-set 严格检测：
+
+- 拆分两个函数：
+  - `resolve_uplink_chain(user_id, max_level=15)` —— 订单分润用，硬上限
+  - `resolve_uplink_chain_unbounded(user_id)` —— 环检测 + 调试用，无上限
+- 任何深度的环都能被识别（避免"100 层以上藏着环"的极端漏洞）
 
 ## 规则 #3 — 退款原路回滚
 

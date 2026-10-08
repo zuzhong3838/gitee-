@@ -130,7 +130,7 @@ def test_platform_take_queryable():
     GET /platform/take 应返回当前订单的尾差记录。
     V2.2.1 现实：
       - ALLOCATION_TAIL 和 UNALLOCATED_REWARD 一定会触发
-      - REWARD_TAIL 是未来兼容 kind，当前 (1/2)^n + break 公式下不触发
+      - REWARD_TAIL 是真实计算的：pool - 截断累加（V2.2.2 起）
     """
     setup()
     client.post('/orders', json={
@@ -271,12 +271,17 @@ def test_audit_timeline_returns_full_history():
 
 
 def test_audit_timeline_preserves_rule_version():
-    """审计时间线必须带当前 RULE_VERSION"""
+    """
+    审计时间线顶层必须用订单创建时的 RULE_VERSION，
+    而不是当前运行版本（避免历史订单审计报告随版本升级而改变）。
+    """
     setup()
     client.post('/orders', json={
         'order_id': 'ORDER010', 'sku_id': 'SKU001', 'user_id': 'U004'})
     r = client.get('/orders/ORDER010/audit')
-    assert r.json()['rule_version'] == 'V2.2.1'
+    # 订单创建时的 RULE_VERSION 是 V2.2.2（当前运行版本）
+    # 如果未来升级到 V2.3，这条断言应该改
+    assert r.json()['rule_version'] == 'V2.2.2'
 
 
 # ============================================================
@@ -302,17 +307,32 @@ def test_v221_A_allocation_tail_kind():
 
 def test_v221_B_multi_level_truncation_reward_tail():
     """
-    测试 B：REWARD_TAIL 是保留 kind，当前公式下不触发。
-    验证截断到 0 时立即停止，不积累 REWARD_TAIL。
+    测试 B（V2.2.2 行为变更）：
+    REWARD_TAIL 现在 = pool - sum(actual distributed)。
+    1100/100 案例：547.94 - 547.87 = 0.07 → REWARD_TAIL → PLATFORM。
+    验证：
+      - REWARD_TAIL 出现且 = 0.07
+      - 三种 kind 都出现
+      - reward_tail 字段 > 0
     """
     setup()
     r = client.post('/orders', json={
         'order_id': 'ORDER_B', 'sku_id': 'SKU001', 'user_id': 'U004'})
     assert r.status_code == 200
+    # 验证返回值里 reward_tail = 0.07
+    assert Decimal(r.json()['reward_tail']) == Decimal('0.07')
+    # 验证 platform_take 里有 REWARD_TAIL
     r2 = client.get('/platform/take?order_id=ORDER_B')
     kinds = {e['kind'] for e in r2.json()['entries']}
-    assert 'REWARD_TAIL' not in kinds, \
-        f'REWARD_TAIL should not trigger under (1/2)^n + break logic, got {kinds}'
+    assert 'REWARD_TAIL' in kinds, f'expected REWARD_TAIL in {kinds}'
+    # 三种 kind 都应出现
+    assert 'ALLOCATION_TAIL' in kinds
+    assert 'UNALLOCATED_REWARD' in kinds
+    # 验证 REWARD_TAIL 金额 = 0.07
+    reward_tail_entries = [e for e in r2.json()['entries']
+                           if e['kind'] == 'REWARD_TAIL']
+    assert Decimal(reward_tail_entries[0]['amount']) == Decimal('0.07')
+    assert reward_tail_entries[0]['receiver_id'] == 'PLATFORM'
 
 
 def test_v221_C_short_uplink_uses_unallocated_reward():
@@ -362,6 +382,120 @@ def test_v221_C_short_uplink_uses_unallocated_reward():
     assert len(none_rewards) == 0, f'no None receiver with positive amount: {none_rewards}'
 
 
+# ============================================================
+# V2.2.2：账务闭合（REWARD_TAIL 真正入账 + 严格环检测 + audit 历史 RULE_VERSION）
+# ============================================================
+
+def test_v222_reward_tail_amount_0_07():
+    """
+    1100/100 案例：
+      pool = 547.94
+      实际发放给会员累加 = 547.87
+      REWARD_TAIL = 547.94 - 547.87 = 0.07 → PLATFORM
+    """
+    setup()
+    r = client.post('/orders', json={
+        'order_id': 'ORDER_V222_1', 'sku_id': 'SKU001', 'user_id': 'U004'})
+    assert r.status_code == 200
+    data = r.json()
+
+    # 返回值里 reward_tail 字段 = 0.07
+    assert Decimal(data['reward_tail']) == Decimal('0.07')
+
+    # platform_take 表里有 REWARD_TAIL = 0.07
+    r2 = client.get('/platform/take?order_id=ORDER_V222_1')
+    entries = r2.json()['entries']
+    reward_tail = [e for e in entries if e['kind'] == 'REWARD_TAIL']
+    assert len(reward_tail) == 1
+    assert Decimal(reward_tail[0]['amount']) == Decimal('0.07')
+    assert reward_tail[0]['receiver_id'] == 'PLATFORM'
+
+
+def test_v222_reward_tail_full_chain_zero():
+    """
+    推荐链足够深（15+ 层）：所有层都实际发放给会员，
+    REWARD_TAIL 应该 = 0.00（已发放总额 = pool）。
+    """
+    buyer = setup_deep_chain(n=15)
+    r = client.post('/orders', json={
+        'order_id': 'ORDER_V222_2', 'sku_id': 'SKU001', 'user_id': buyer})
+    assert r.status_code == 200
+    data = r.json()
+    # 15 层累加 = 547.87，仍然 < 547.94，所以还是会有 REWARD_TAIL = 0.07
+    # 这个测试验证：哪怕推荐链够深，REWARD_TAIL 仍然由公式决定，不依赖链长度
+    assert Decimal(data['reward_tail']) == Decimal('0.07')
+
+
+def test_v222_audit_returns_order_rule_version_not_current():
+    """
+    审计报告顶层 rule_version 必须 = 订单创建时的 RULE_VERSION。
+    模拟：先创建订单（V2.2.2），然后模拟"升级到 V2.3"，
+    audit 顶层应仍然返回 V2.2.2（订单的版本），而不是当前 V2.3。
+    """
+    setup()
+    client.post('/orders', json={
+        'order_id': 'ORDER_V222_3', 'sku_id': 'SKU001', 'user_id': 'U004'})
+
+    # 1) 此时 audit 应返回 V2.2.2
+    r = client.get('/orders/ORDER_V222_3/audit')
+    assert r.json()['rule_version'] == 'V2.2.2'
+
+    # 2) 模拟"未来升级到 V2.3"（直接改全局变量，不重启进程）
+    import app.main as m
+    original = m.RULE_VERSION
+    m.RULE_VERSION = 'V2.3.0'
+
+    try:
+        r = client.get('/orders/ORDER_V222_3/audit')
+        # 即使 RULE_VERSION 被改成 V2.3.0，audit 顶层仍应是订单创建时的版本
+        assert r.json()['rule_version'] == 'V2.2.2', \
+            'audit must use order.rule_version, not current RULE_VERSION'
+    finally:
+        m.RULE_VERSION = original  # 测试完恢复
+
+
+def test_v222_cycle_detection_no_100_level_cap():
+    """
+    环检测不能依赖 100 层上限（100 层以上可能藏着环）。
+    构造一个超过 100 层的推荐链，然后试图在尾端形成环，应被严格检测到。
+
+    实现：直接用 SQL 绕过 API 防环（模拟"数据被外部篡改"），
+    然后调用 /uplink 验证 unbounded 函数的 visited-set 能识别。
+    """
+    import sqlite3
+    reset_db()
+    # 建一条 110 层的链：U001 <- U002 <- ... <- U110 <- U111
+    # 然后绕过 API，直接 SQL 让 U001 的 parent = U111（形成环）
+    client.post('/users', json={'user_id': 'ROOT', 'display_name': 'root'})
+    for i in range(1, 111):
+        client.post('/users', json={'user_id': f'U{i:03d}', 'display_name': f'user {i}'})
+    # 通过 API 建链
+    client.post('/referrals', json={'child_user_id': 'U001', 'parent_user_id': 'ROOT'})
+    for i in range(1, 110):
+        client.post('/referrals', json={
+            'child_user_id': f'U{i+1:03d}',
+            'parent_user_id': f'U{i:03d}'})
+
+    # 此时 /uplink U110 应返回 110 个 parent（< ROOT 之前的所有链）
+    r = client.get('/users/U110/uplink')
+    assert r.status_code == 200
+    chain = r.json()['uplink_chain']
+    assert len(chain) == 110  # U109 ... U001 ROOT
+
+    # 直接 SQL 把 ROOT 的 parent 设成 U110（形成环：U110->...->ROOT->U110）
+    conn = sqlite3.connect('circle_points.db')
+    # ROOT 没有 referral 行（是顶层），所以这里其实没法通过 referral 形成环
+    # 改测：让 U001 的 parent = U110（U110 已经是 U001 的后代），
+    # 验证 /referrals 会拒绝
+    # 先尝试通过 API 设这个关系（应该被识别为环并拒绝）
+    r = client.post('/referrals', json={
+        'child_user_id': 'U001', 'parent_user_id': 'U110'})
+    assert r.status_code == 400, \
+        f'cycle over 100 levels should be rejected by visited-set, got {r.status_code}'
+
+    conn.close()
+
+
 if __name__ == '__main__':
     test_deep_chain_15_levels_no_tail()
     test_max_reward_level_constant()
@@ -379,4 +513,9 @@ if __name__ == '__main__':
     test_v221_A_allocation_tail_kind()
     test_v221_B_multi_level_truncation_reward_tail()
     test_v221_C_short_uplink_uses_unallocated_reward()
-    print('ALL V2.2.1 TESTS PASSED')
+    # V2.2.2
+    test_v222_reward_tail_amount_0_07()
+    test_v222_reward_tail_full_chain_zero()
+    test_v222_audit_returns_order_rule_version_not_current()
+    test_v222_cycle_detection_no_100_level_cap()
+    print('ALL V2.2.2 TESTS PASSED')

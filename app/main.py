@@ -1,6 +1,6 @@
 """
 ================================================================================
-                circle-points  后端主程序  V2.2.1
+                circle-points  后端主程序  V2.2.2
 ================================================================================
 
 【给小白看的修改手册】(读这一段就够了，后面的代码会自动看懂)
@@ -145,7 +145,7 @@ json：把数据序列化算哈希。
 getcontext().prec = 40            # Decimal 全局精度
 DB = 'circle_points.db'          # SQLite 数据库文件名（可以改）
 
-RULE_VERSION = 'V2.2.1'          # 规则版本号（改了 = 发新规则）
+RULE_VERSION = 'V2.2.2'          # 规则版本号（改了 = 发新规则）
 CENT = Decimal('0.01')            # "分"单位，用于 quantize 截断
 
 # ── 规则 #1：最大分润层数 ──
@@ -298,7 +298,7 @@ init_db()
 # FastAPI 应用初始化
 # ============================================================
 
-app = FastAPI(title='circle-points V2.2.1', version='0.3.1')
+app = FastAPI(title='circle-points V2.2.2', version='0.3.2')
 """
 FastAPI 应用实例。
 title 显示在 /docs 页面顶部。
@@ -395,12 +395,13 @@ def chain_record(order_id, event_type, payload):
 def resolve_uplink_chain(buyer_user_id: str, max_level: int = MAX_REWARD_LEVEL) -> List[str]:
     """
     【功能】从买家向上爬推荐链，返回 [直接上级, 上级的上级, ...]。
+    【用途】订单分润时使用——硬上限 max_level（业务规则，业务硬规则 #1）。
     【返回】index 0 = 第 1 层，index 1 = 第 2 层 ...
     【例子】
       推荐链：U001 <- U002 <- U003 <- U004（U004 是买家）
-      resolve_uplink_chain('U004') → ['U003', 'U002', 'U001']
+      resolve_uplink_chain('U004', max_level=15) → ['U003', 'U002', 'U001']
     【停止条件】
-      1. 爬到 max_level 层（默认 15，业务硬规则）
+      1. 爬到 max_level 层（默认 15）
       2. 某层没有 parent（推荐链中断）
     【找不到上级】返回空列表（不是 None）。
     """
@@ -416,6 +417,40 @@ def resolve_uplink_chain(buyer_user_id: str, max_level: int = MAX_REWARD_LEVEL) 
         parent = row['parent_user_id']
         chain.append(parent)
         current = parent  # 继续往上爬
+    c.close()
+    return chain
+
+
+def resolve_uplink_chain_unbounded(buyer_user_id: str) -> List[str]:
+    """
+    【功能】从买家向上爬推荐链，**无层数上限**，用于环检测和调试。
+    【用途】环检测（POST /referrals）和调试接口（GET /uplink）。
+    【和 resolve_uplink_chain 的区别】
+      - 那个有 max_level 硬上限（业务规则）
+      - 这个无上限，爬到根为止
+    【重要】内部用 visited set 防推荐环；
+      理论上推荐关系表里不应该有环（被 /referrals 防住），但这里再防一次。
+    【返回】完整推荐链 list[str]
+    """
+    chain = []
+    visited = set()
+    visited.add(buyer_user_id)  # 买家本身算已访问，避免从买家直接指回买家
+    current = buyer_user_id
+    c = db()
+    while True:
+        row = c.execute(
+            'SELECT parent_user_id FROM referral WHERE child_user_id=?',
+            (current,)).fetchone()
+        if not row:
+            break
+        parent = row['parent_user_id']
+        if parent in visited:
+            # 理论上不该发生（/referrals 已经阻止过环）
+            # 如果发生，说明数据被外部篡改，安全起见直接停
+            break
+        visited.add(parent)
+        chain.append(parent)
+        current = parent
     c.close()
     return chain
 
@@ -520,7 +555,8 @@ def create_referral(x: ReferralIn):
                          (x.parent_user_id,)).fetchone():
             raise HTTPException(404, 'parent user not found')
         # 防推荐环：如果把 parent 设成 child 的某个下级，就会形成环
-        chain = resolve_uplink_chain(x.parent_user_id, max_level=100)
+        # 用 unbounded + visited-set 严格检测，无 100 层漏洞
+        chain = resolve_uplink_chain_unbounded(x.parent_user_id)
         if x.child_user_id in chain:
             raise HTTPException(400, 'referral would create a cycle')
         c.execute('INSERT INTO referral(child_user_id, parent_user_id, created_at)'
@@ -537,9 +573,9 @@ def create_referral(x: ReferralIn):
 def get_uplink(user_id: str):
     """
     GET /users/{user_id}/uplink
-    【功能】查这个用户的完整推荐链（调试用）。
+    【功能】查这个用户的完整推荐链（调试用，无层数上限）。
     """
-    chain = resolve_uplink_chain(user_id, max_level=100)
+    chain = resolve_uplink_chain_unbounded(user_id)
     c = db()
     u = c.execute('SELECT user_id, display_name, role, status FROM user WHERE user_id=?',
                   (user_id,)).fetchone()
@@ -622,10 +658,9 @@ def create_order(x: OrderIn):
     # ── 第 7 步：多层分润 ──
     uplink = resolve_uplink_chain(x.user_id, max_level=MAX_REWARD_LEVEL)
     rewards = []
-    distributed_total = Decimal('0.00')
+    distributed_total = Decimal('0.00')      # 实际发放给会员的累加（不计入 UNALLOCATED_REWARD）
     level = 1
-    reward_tail_acc = Decimal('0.00')        # REWARD_TAIL 累计（当前公式下不会 >0）
-    unallocated_reward_acc = Decimal('0.00')  # UNALLOCATED_REWARD 累计
+    unallocated_reward_acc = Decimal('0.00')  # UNALLOCATED_REWARD 累计（推荐链断的层）
 
     # 公式：(B × 200/365) × (1/2)^level，截断到分
     # 第 1 层 = 一半，第 2 层 = 四分之一，第 3 层 = 八分之一 ...
@@ -653,7 +688,7 @@ def create_order(x: OrderIn):
             })
             distributed_total += amount
         else:
-            # 推荐链不存在 → UNALLOCATED_REWARD（V2.2.1 拆出来）
+            # 推荐链不存在 → UNALLOCATED_REWARD
             unallocated_reward_acc += amount
             rewards.append({
                 'level': level, 'receiver_id': PLATFORM_RECEIVER_ID,
@@ -663,13 +698,20 @@ def create_order(x: OrderIn):
 
         level += 1
 
-    # ── 第 8 步：写平台尾差（REWARD_TAIL，目前永远 0；保留 kind 兼容未来公式）──
-    if reward_tail_acc > Decimal('0.00'):
+    # ── 第 8 步：算 REWARD_TAIL ──
+    # REWARD_TAIL = pool - (distributed_total + unallocated_reward_acc)
+    # 含义：奖励池减去"实际发放给会员 + 推荐链不存在但走公式累加的值"
+    #      = 截断尾差（公式理论值 vs 截断累加值的差，账务闭合用）
+    # 例如 1100/100 案例：547.94 - 547.87 = 0.07
+    reward_tail = trunc2(pool - distributed_total - unallocated_reward_acc)
+
+    # ── 第 9 步：写 platform_take（REWARD_TAIL + UNALLOCATED_REWARD）──
+    if reward_tail > Decimal('0.00'):
         c.execute('INSERT INTO platform_take(order_id,receiver_id,kind,amount,reason,'
                   'rule_version,created_at) VALUES(?,?,?,?,?,?,?)',
                   (x.order_id, PLATFORM_RECEIVER_ID, 'REWARD_TAIL',
-                   str(reward_tail_acc),
-                   'multi-level (1/2)^n truncation tail -> PLATFORM',
+                   str(reward_tail),
+                   'pool - sum(actual distributed): (1/2)^n truncation tail -> PLATFORM',
                    RULE_VERSION, t))
 
     # ── 第 9 步：写 UNALLOCATED_REWARD ──
@@ -692,10 +734,10 @@ def create_order(x: OrderIn):
         'company': str(company),
         'pool': str(pool),
         'allocation_tail': str(allocation_tail),
-        'reward_tail': str(reward_tail_acc),
+        'reward_tail': str(reward_tail),
         'unallocated_reward': str(unallocated_reward_acc),
         'platform_take_total': str(
-            allocation_tail + reward_tail_acc + unallocated_reward_acc),
+            allocation_tail + reward_tail + unallocated_reward_acc),
         'rewards': rewards,
         'rule_version': RULE_VERSION,
         'max_reward_level_enforced': MAX_REWARD_LEVEL,
@@ -907,7 +949,10 @@ def audit_order(order_id: str):
     timeline.sort(key=lambda x: (x['ts'], x['seq']))
     return {
         'order_id': order_id,
-        'rule_version': RULE_VERSION,
+        # 关键：用订单创建时的 RULE_VERSION，而不是当前运行版本。
+        # 否则历史订单的审计报告会随版本升级而改变（"V2.3 看到的 V2.2 订单"
+        # 顶层却写 V2.3），这是审计歧义。
+        'rule_version': o['rule_version'],
         'timeline': timeline,
         'note': 'append-only audit trail. Any reversal entries are flagged with direction=REVERSAL.',
     }
